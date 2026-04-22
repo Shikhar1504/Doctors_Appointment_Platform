@@ -3,6 +3,11 @@
 import { db } from "@/lib/prisma";
 import { auth } from "@clerk/nextjs/server";
 import { revalidatePath } from "next/cache";
+import { z } from "zod";
+
+const payoutSchema = z.object({
+  paypalEmail: z.string().email("Valid PayPal email is required"),
+});
 
 const CREDIT_VALUE = 10; // $10 per credit total
 const PLATFORM_FEE_PER_CREDIT = 2; // $2 platform fee
@@ -30,52 +35,68 @@ export async function requestPayout(formData) {
       throw new Error("Doctor not found");
     }
 
-    const paypalEmail = formData.get("paypalEmail");
+    const rawData = {
+      paypalEmail: formData.get("paypalEmail"),
+    };
 
-    if (!paypalEmail) {
-      throw new Error("PayPal email is required");
+    const validatedData = payoutSchema.safeParse(rawData);
+    if (!validatedData.success) {
+      throw new Error(validatedData.error.errors[0].message);
     }
 
-    // Check if doctor has any pending payout requests
-    const existingPendingPayout = await db.payout.findFirst({
-      where: {
-        doctorId: doctor.id,
-        status: "PROCESSING",
-      },
-    });
+    const { paypalEmail } = validatedData.data;
 
-    if (existingPendingPayout) {
-      throw new Error(
-        "You already have a pending payout request. Please wait for it to be processed."
-      );
-    }
+    // Use transaction to ensure consistency
+    const payout = await db.$transaction(async (tx) => {
+      // Re-fetch doctor to get latest credits
+      const currentDoctor = await tx.user.findUnique({
+        where: { id: doctor.id },
+      });
 
-    // Get doctor's current credit balance
-    const creditCount = doctor.credits;
+      // Check if doctor has any pending payout requests
+      const existingPendingPayout = await tx.payout.findFirst({
+        where: {
+          doctorId: currentDoctor.id,
+          status: "PROCESSING",
+        },
+      });
 
-    if (creditCount === 0) {
-      throw new Error("No credits available for payout");
-    }
+      if (existingPendingPayout) {
+        throw new Error(
+          "You already have a pending payout request. Please wait for it to be processed."
+        );
+      }
 
-    if (creditCount < 1) {
-      throw new Error("Minimum 1 credit required for payout");
-    }
+      const creditCount = currentDoctor.credits;
 
-    const totalAmount = creditCount * CREDIT_VALUE;
-    const platformFee = creditCount * PLATFORM_FEE_PER_CREDIT;
-    const netAmount = creditCount * DOCTOR_EARNINGS_PER_CREDIT;
+      if (creditCount < 1) {
+        throw new Error("Minimum 1 credit required for payout");
+      }
 
-    // Create payout request
-    const payout = await db.payout.create({
-      data: {
-        doctorId: doctor.id,
-        amount: totalAmount,
-        credits: creditCount,
-        platformFee,
-        netAmount,
-        paypalEmail,
-        status: "PROCESSING",
-      },
+      const totalAmount = creditCount * CREDIT_VALUE;
+      const platformFee = creditCount * PLATFORM_FEE_PER_CREDIT;
+      const netAmount = creditCount * DOCTOR_EARNINGS_PER_CREDIT;
+
+      // 1. Create payout request
+      const newPayout = await tx.payout.create({
+        data: {
+          doctorId: currentDoctor.id,
+          amount: totalAmount,
+          credits: creditCount,
+          platformFee,
+          netAmount,
+          paypalEmail,
+          status: "PROCESSING",
+        },
+      });
+
+      // 2. Deduct all credits from doctor
+      await tx.user.update({
+        where: { id: currentDoctor.id },
+        data: { credits: { decrement: creditCount } },
+      });
+
+      return newPayout;
     });
 
     revalidatePath("/doctor");

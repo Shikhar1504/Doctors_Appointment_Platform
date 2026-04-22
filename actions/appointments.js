@@ -5,8 +5,23 @@ import { auth } from "@clerk/nextjs/server";
 import { revalidatePath } from "next/cache";
 import { deductCreditsForAppointment } from "@/actions/credits";
 import { Vonage } from "@vonage/server-sdk";
-import { addDays, addMinutes, format, isBefore, endOfDay } from "date-fns";
+import {
+  addDays,
+  addMinutes,
+  format,
+  isBefore,
+  endOfDay,
+  addHours,
+} from "date-fns";
 import { Auth } from "@vonage/auth";
+import { z } from "zod";
+
+const bookAppointmentSchema = z.object({
+  doctorId: z.string().min(1, "Doctor ID is required"),
+  startTime: z.coerce.date(),
+  endTime: z.coerce.date(),
+  description: z.string().optional().nullable(),
+});
 
 // Initialize Vonage Video API client
 const credentials = new Auth({
@@ -39,100 +54,116 @@ export async function bookAppointment(formData) {
       throw new Error("Patient not found");
     }
 
-    // Parse form data
-    const doctorId = formData.get("doctorId");
-    const startTime = new Date(formData.get("startTime"));
-    const endTime = new Date(formData.get("endTime"));
-    const patientDescription = formData.get("description") || null;
+    // Parse and validate form data
+    const rawData = {
+      doctorId: formData.get("doctorId"),
+      startTime: formData.get("startTime"),
+      endTime: formData.get("endTime"),
+      description: formData.get("description"),
+    };
 
-    // Validate input
-    if (!doctorId || !startTime || !endTime) {
-      throw new Error("Doctor, start time, and end time are required");
+    const validatedData = bookAppointmentSchema.safeParse(rawData);
+    if (!validatedData.success) {
+      throw new Error(validatedData.error.errors[0].message);
     }
 
-    // Check if the doctor exists and is verified
-    const doctor = await db.user.findUnique({
-      where: {
-        id: doctorId,
-        role: "DOCTOR",
-        verificationStatus: "VERIFIED",
-      },
-    });
+    const {
+      doctorId,
+      startTime,
+      endTime,
+      description: patientDescription,
+    } = validatedData.data;
 
-    if (!doctor) {
-      throw new Error("Doctor not found or not verified");
+    // Enforce 2-hour buffer time for bookings
+    const minAllowedTime = addHours(new Date(), 2);
+    if (startTime < minAllowedTime) {
+      throw new Error(
+        "Appointments must be booked at least 2 hours in advance",
+      );
     }
 
-    // Check if the patient has enough credits (2 credits per appointment)
-    if (patient.credits < 2) {
-      throw new Error("Insufficient credits to book an appointment");
-    }
-
-    // Check if the requested time slot is available
-    const overlappingAppointment = await db.appointment.findFirst({
-      where: {
-        doctorId: doctorId,
-        status: "SCHEDULED",
-        OR: [
-          {
-            // New appointment starts during an existing appointment
-            startTime: {
-              lte: startTime,
-            },
-            endTime: {
-              gt: startTime,
-            },
-          },
-          {
-            // New appointment ends during an existing appointment
-            startTime: {
-              lt: endTime,
-            },
-            endTime: {
-              gte: endTime,
-            },
-          },
-          {
-            // New appointment completely overlaps an existing appointment
-            startTime: {
-              gte: startTime,
-            },
-            endTime: {
-              lte: endTime,
-            },
-          },
-        ],
-      },
-    });
-
-    if (overlappingAppointment) {
-      throw new Error("This time slot is already booked");
-    }
-
-    // Create a new Vonage Video API session
+    // Create a new Vonage Video API session (can be done outside transaction as it's external)
     const sessionId = await createVideoSession();
 
-    // Deduct credits from patient and add to doctor
-    const { success, error } = await deductCreditsForAppointment(
-      patient.id,
-      doctor.id
-    );
+    // Perform all database operations inside a single transaction
+    const appointment = await db.$transaction(async (tx) => {
+      // 1. Fetch patient again to ensure up-to-date credits
+      const currentPatient = await tx.user.findUnique({
+        where: { id: patient.id },
+      });
 
-    if (!success) {
-      throw new Error(error || "Failed to deduct credits");
-    }
+      if (currentPatient.credits < 2) {
+        throw new Error("Insufficient credits to book an appointment");
+      }
 
-    // Create the appointment with the video session ID
-    const appointment = await db.appointment.create({
-      data: {
-        patientId: patient.id,
-        doctorId: doctor.id,
-        startTime,
-        endTime,
-        patientDescription,
-        status: "SCHEDULED",
-        videoSessionId: sessionId, // Store the Vonage session ID
-      },
+      // 2. Fetch and verify doctor
+      const doctor = await tx.user.findUnique({
+        where: { id: doctorId, role: "DOCTOR", verificationStatus: "VERIFIED" },
+      });
+
+      if (!doctor) {
+        throw new Error("Doctor not found or not verified");
+      }
+
+      // 3. Check for overlapping appointments
+      const overlappingAppointment = await tx.appointment.findFirst({
+        where: {
+          doctorId: doctorId,
+          status: "SCHEDULED",
+          OR: [
+            { startTime: { lte: startTime }, endTime: { gt: startTime } },
+            { startTime: { lt: endTime }, endTime: { gte: endTime } },
+            { startTime: { gte: startTime }, endTime: { lte: endTime } },
+          ],
+        },
+      });
+
+      if (overlappingAppointment) {
+        throw new Error("This time slot is already booked");
+      }
+
+      // 4. Create the appointment
+      const newAppointment = await tx.appointment.create({
+        data: {
+          patientId: patient.id,
+          doctorId: doctor.id,
+          startTime,
+          endTime,
+          patientDescription,
+          status: "SCHEDULED",
+          videoSessionId: sessionId,
+        },
+      });
+
+      // 5. Deduct credits from patient
+      await tx.creditTransaction.create({
+        data: {
+          userId: patient.id,
+          amount: -2,
+          type: "APPOINTMENT_DEDUCTION",
+          appointmentId: newAppointment.id,
+        },
+      });
+      await tx.user.update({
+        where: { id: patient.id },
+        data: { credits: { decrement: 2 } },
+      });
+
+      // 6. Add credits to doctor
+      await tx.creditTransaction.create({
+        data: {
+          userId: doctor.id,
+          amount: 2,
+          type: "APPOINTMENT_DEDUCTION",
+          appointmentId: newAppointment.id,
+        },
+      });
+      await tx.user.update({
+        where: { id: doctor.id },
+        data: { credits: { increment: 2 } },
+      });
+
+      return newAppointment;
     });
 
     revalidatePath("/appointments");
@@ -211,7 +242,7 @@ export async function generateVideoToken(formData) {
 
     if (timeDifference > 30) {
       throw new Error(
-        "The call will be available 30 minutes before the scheduled time"
+        "The call will be available 30 minutes before the scheduled time",
       );
     }
 
@@ -341,12 +372,12 @@ export async function getAvailableTimeSlots(doctorId) {
       availabilityStart.setFullYear(
         day.getFullYear(),
         day.getMonth(),
-        day.getDate()
+        day.getDate(),
       );
       availabilityEnd.setFullYear(
         day.getFullYear(),
         day.getMonth(),
-        day.getDate()
+        day.getDate(),
       );
 
       let current = new Date(availabilityStart);
@@ -358,8 +389,9 @@ export async function getAvailableTimeSlots(doctorId) {
       ) {
         const next = addMinutes(current, 30);
 
-        // Skip past slots
-        if (isBefore(current, now)) {
+        // Skip past slots and enforce 2-hour buffer
+        const minBookingTime = addHours(now, 2);
+        if (isBefore(current, minBookingTime)) {
           current = next;
           continue;
         }
@@ -381,7 +413,7 @@ export async function getAvailableTimeSlots(doctorId) {
             endTime: next.toISOString(),
             formatted: `${format(current, "h:mm a")} - ${format(
               next,
-              "h:mm a"
+              "h:mm a",
             )}`,
             day: format(current, "EEEE, MMMM d"),
           });

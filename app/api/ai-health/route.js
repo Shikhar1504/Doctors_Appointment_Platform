@@ -1,8 +1,6 @@
 import { GoogleGenerativeAI } from "@google/generative-ai";
 import { NextResponse } from "next/server";
 
-const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY);
-
 // Available model names to try (in order of preference)
 // Note: gemini-2.5-pro sometimes returns empty responses, so we prefer other models
 const AVAILABLE_MODELS = [
@@ -15,10 +13,9 @@ const AVAILABLE_MODELS = [
   "gemini-2.5-pro", // Last resort due to empty response issues
 ];
 
-async function getWorkingModel() {
+async function getWorkingModel(genAI) {
   for (const modelName of AVAILABLE_MODELS) {
     try {
-      console.log(`Trying model: ${modelName}`);
       const model = genAI.getGenerativeModel({ model: modelName });
 
       // Test the model with a simple prompt
@@ -27,14 +24,11 @@ async function getWorkingModel() {
       
       // Check if the model returns empty responses (gemini-2.5-pro issue)
       if (!testResponse || testResponse.trim().length === 0) {
-        console.log(`❌ Model ${modelName} returned empty response, skipping...`);
         continue;
       }
 
-      console.log(`✅ Successfully connected to model: ${modelName}`);
       return { model, modelName };
     } catch (error) {
-      console.log(`❌ Model ${modelName} failed:`, error.message);
       continue;
     }
   }
@@ -89,9 +83,10 @@ export async function POST(request) {
       throw new Error("GEMINI_API_KEY environment variable is not set");
     }
 
+    const genAI = new GoogleGenerativeAI(process.env.GEMINI_API_KEY);
+
     // Get a working model
-    const { model, modelName } = await getWorkingModel();
-    console.log(`🤖 Using model: ${modelName}`);
+    const { model, modelName } = await getWorkingModel(genAI);
 
     // Create a health-focused prompt that includes urgency determination and specialist recommendations
     const prompt = `You are CareMeet AI, a professional healthcare assistant. Analyze the following health concern and provide a comprehensive response with urgency classification and specialist recommendations.
@@ -158,14 +153,11 @@ CRITICAL:
 
     // Check if the model returned empty text (known issue with gemini-2.5-pro)
     if (!text || text.trim().length === 0) {
-      console.log(`❌ Model ${modelName} returned empty response for actual prompt`);
-      
       // Try to get a different working model
       const remainingModels = AVAILABLE_MODELS.filter(m => m !== modelName);
       
       for (const fallbackModelName of remainingModels) {
         try {
-          console.log(`🔄 Trying fallback model: ${fallbackModelName}`);
           const fallbackModel = genAI.getGenerativeModel({ model: fallbackModelName });
           
           const fallbackResult = await fallbackModel.generateContent(prompt);
@@ -173,12 +165,10 @@ CRITICAL:
           const fallbackText = fallbackResponse.text();
           
           if (fallbackText && fallbackText.trim().length > 0) {
-            console.log(`✅ Fallback model ${fallbackModelName} worked!`);
             text = fallbackText;
             break;
           }
         } catch (fallbackError) {
-          console.log(`❌ Fallback model ${fallbackModelName} failed:`, fallbackError.message);
           continue;
         }
       }
@@ -195,7 +185,6 @@ CRITICAL:
     
     if (urgencyMatch) {
       aiGeneratedUrgency = urgencyMatch[1].trim().replace(/["\']/g, '');
-      console.log('🎯 AI Generated Urgency:', aiGeneratedUrgency);
       // Remove the urgency level line from the main text
       text = text.replace(/URGENCY_LEVEL:[^\n]+\n?/i, '');
     }
@@ -211,7 +200,6 @@ CRITICAL:
         .split(',')
         .map(s => s.trim().replace(/["\']/g, ''))
         .filter(s => s.length > 0);
-      console.log('👨‍⚕️ AI Generated Specialists:', aiGeneratedSpecialists);
       // Remove the specialists line from the main text
       text = text.replace(/SPECIALISTS:[^\n]+\n?/i, '');
     }
@@ -221,7 +209,6 @@ CRITICAL:
 
     // Use AI-generated urgency if available, otherwise fall back to keyword detection
     const urgencyLevel = aiGeneratedUrgency || determineUrgency(message);
-    console.log('📊 Final Urgency Level Used:', urgencyLevel);
 
     // Get appropriate recommendations based on urgency level
     const getRecommendations = (urgency) => {
@@ -253,10 +240,6 @@ CRITICAL:
 ---`;
 
     const finalMessage = text + standardizedUrgencyBox;
-
-    // Debug: Log the AI response to check if it's generating detailed content
-    console.log('AI Generated Text Length:', text.length);
-    console.log('AI Generated Text Preview:', text.substring(0, 200));
     
     // Parse the response to extract key information
     const aiResponse = {
@@ -436,7 +419,6 @@ function suggestSpecialties(message, aiUrgency, aiGeneratedSpecialists = []) {
 
   // If AI provided specialists, use them as the primary suggestion source
   if (aiGeneratedSpecialists && aiGeneratedSpecialists.length > 0) {
-    console.log('🤖 Using AI-generated specialists:', aiGeneratedSpecialists);
     
     // Map AI specialists to our app's available specialties
     const specialtyMapping = {
@@ -524,7 +506,6 @@ function suggestSpecialties(message, aiUrgency, aiGeneratedSpecialists = []) {
       suggestions.specialists = suggestions.specialists.filter(s => s !== primarySpecialty);
     }
     
-    console.log('🎯 Final AI-based suggestions:', suggestions);
     return suggestions;
   }
 
@@ -716,7 +697,6 @@ function suggestSpecialties(message, aiUrgency, aiGeneratedSpecialists = []) {
     suggestions.browseUrl = "/doctors?specialty=Oncology";
   }
 
-  console.log('🏥 Specialty suggestions generated:', suggestions);
   return suggestions;
 }
 

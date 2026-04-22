@@ -3,6 +3,12 @@
 import { db } from "@/lib/prisma";
 import { auth } from "@clerk/nextjs/server";
 import { revalidatePath } from "next/cache";
+import { z } from "zod";
+
+const availabilitySchema = z.object({
+  startTime: z.coerce.date(),
+  endTime: z.coerce.date(),
+});
 
 /**
  * Set doctor's availability slots
@@ -27,14 +33,17 @@ export async function setAvailabilitySlots(formData) {
       throw new Error("Doctor not found");
     }
 
-    // Get form data
-    const startTime = formData.get("startTime");
-    const endTime = formData.get("endTime");
+    const rawData = {
+      startTime: formData.get("startTime"),
+      endTime: formData.get("endTime"),
+    };
 
-    // Validate input
-    if (!startTime || !endTime) {
-      throw new Error("Start time and end time are required");
+    const validatedData = availabilitySchema.safeParse(rawData);
+    if (!validatedData.success) {
+      throw new Error(validatedData.error.errors[0].message);
     }
+
+    const { startTime, endTime } = validatedData.data;
 
     if (startTime >= endTime) {
       throw new Error("Start time must be before end time");
@@ -69,8 +78,8 @@ export async function setAvailabilitySlots(formData) {
     const newSlot = await db.availability.create({
       data: {
         doctorId: doctor.id,
-        startTime: new Date(startTime),
-        endTime: new Date(endTime),
+        startTime: startTime,
+        endTime: endTime,
         status: "AVAILABLE",
       },
     });

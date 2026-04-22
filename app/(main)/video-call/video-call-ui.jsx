@@ -49,16 +49,12 @@ export default function VideoCall({ sessionId, token }) {
       return;
     }
 
-    console.log({ appId, sessionId, token });
-
     try {
       // Initialize the session
       sessionRef.current = window.OT.initSession(appId, sessionId);
 
       // Subscribe to new streams
       sessionRef.current.on("streamCreated", (event) => {
-        console.log(event, "New stream created");
-
         sessionRef.current.subscribe(
           event.stream,
           "subscriber",
@@ -92,12 +88,7 @@ export default function VideoCall({ sessionId, token }) {
           },
           (error) => {
             if (error) {
-              console.error("Publisher error:", error);
               toast.error("Error initializing your camera and microphone");
-            } else {
-              console.log(
-                "Publisher initialized successfully - you should see your video now"
-              );
             }
           }
         );
@@ -116,10 +107,7 @@ export default function VideoCall({ sessionId, token }) {
           if (publisherRef.current) {
             sessionRef.current.publish(publisherRef.current, (error) => {
               if (error) {
-                console.log("Error publishing stream:", error);
                 toast.error("Error publishing your stream");
-              } else {
-                console.log("Stream published successfully");
               }
             });
           }

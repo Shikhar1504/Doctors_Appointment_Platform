@@ -23,7 +23,6 @@ export async function verifyAdmin() {
 
     return user?.role === "ADMIN";
   } catch (error) {
-    console.error("Failed to verify admin:", error);
     return false;
   }
 }
@@ -72,7 +71,6 @@ export async function getVerifiedDoctors() {
 
     return { doctors: verifiedDoctors };
   } catch (error) {
-    console.error("Failed to get verified doctors:", error);
     return { error: "Failed to fetch verified doctors" };
   }
 }
@@ -104,7 +102,6 @@ export async function updateDoctorStatus(formData) {
     revalidatePath("/admin");
     return { success: true };
   } catch (error) {
-    console.error("Failed to update doctor status:", error);
     throw new Error(`Failed to update doctor status: ${error.message}`);
   }
 }
@@ -138,7 +135,6 @@ export async function updateDoctorActiveStatus(formData) {
     revalidatePath("/admin");
     return { success: true };
   } catch (error) {
-    console.error("Failed to update doctor active status:", error);
     throw new Error(`Failed to update doctor status: ${error.message}`);
   }
 }
@@ -173,7 +169,6 @@ export async function getPendingPayouts() {
 
     return { payouts: pendingPayouts };
   } catch (error) {
-    console.error("Failed to fetch pending payouts:", error);
     throw new Error("Failed to fetch pending payouts");
   }
 }
@@ -213,13 +208,17 @@ export async function approvePayout(formData) {
       throw new Error("Payout request not found or already processed");
     }
 
-    // Check if doctor has enough credits
-    if (payout.doctor.credits < payout.credits) {
-      throw new Error("Doctor doesn't have enough credits for this payout");
-    }
-
     // Process the payout in a transaction
     await db.$transaction(async (tx) => {
+      // Check if doctor has enough credits by fetching within transaction
+      const currentDoctor = await tx.user.findUnique({
+        where: { id: payout.doctorId }
+      });
+
+      if (currentDoctor.credits < payout.credits) {
+        throw new Error("Doctor doesn't have enough credits for this payout");
+      }
+
       // Update payout status to PROCESSED
       await tx.payout.update({
         where: {
@@ -257,7 +256,6 @@ export async function approvePayout(formData) {
     revalidatePath("/admin");
     return { success: true };
   } catch (error) {
-    console.error("Failed to approve payout:", error);
     throw new Error(`Failed to approve payout: ${error.message}`);
   }
 }
